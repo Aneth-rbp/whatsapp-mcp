@@ -19,6 +19,7 @@ import (
 
 	_ "github.com/mattn/go-sqlite3"
 	"github.com/mdp/qrterminal"
+	"rsc.io/qr"
 
 	"bytes"
 
@@ -30,6 +31,9 @@ import (
 	waLog "go.mau.fi/whatsmeow/util/log"
 	"google.golang.org/protobuf/proto"
 )
+
+// Present while WhatsApp has unlinked this device; removed on the next successful connection.
+const loggedOutMarker = "store/logged-out"
 
 // Message represents a chat message for our client
 type Message struct {
@@ -463,9 +467,9 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 
 		// Log based on message type
 		if mediaType != "" {
-			fmt.Printf("[%s] %s %s: [%s: %s] %s\n", timestamp, direction, sender, mediaType, filename, content)
+			fmt.Printf("[%s] %s [%s]\n", timestamp, direction, mediaType)
 		} else if content != "" {
-			fmt.Printf("[%s] %s %s: %s\n", timestamp, direction, sender, content)
+			fmt.Printf("[%s] %s text\n", timestamp, direction)
 		}
 	}
 }
@@ -610,7 +614,7 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 		return false, "", "", "", fmt.Errorf("incomplete media information for download")
 	}
 
-	fmt.Printf("Attempting to download media for message %s in chat %s...\n", messageID, chatJID)
+	fmt.Println("Attempting to download media")
 
 	// Extract direct path from URL
 	directPath := extractDirectPathFromURL(url)
@@ -641,7 +645,7 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	}
 
 	// Download the media using whatsmeow client
-	mediaData, err := client.Download(downloader)
+	mediaData, err := client.Download(context.Background(), downloader)
 	if err != nil {
 		return false, "", "", "", fmt.Errorf("failed to download media: %v", err)
 	}
@@ -703,7 +707,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 			return
 		}
 
-		fmt.Println("Received request to send message", req.Message, req.MediaPath)
+		fmt.Println("Received request to send message")
 
 		// Send the message
 		success, message := sendWhatsAppMessage(client, req.Recipient, req.Message, req.MediaPath)
@@ -775,7 +779,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 	})
 
 	// Start the server
-	serverAddr := fmt.Sprintf(":%d", port)
+	serverAddr := fmt.Sprintf("127.0.0.1:%d", port)
 	fmt.Printf("Starting REST API server on %s...\n", serverAddr)
 
 	// Run server in a goroutine so it doesn't block
@@ -800,14 +804,14 @@ func main() {
 		return
 	}
 
-	container, err := sqlstore.New("sqlite3", "file:store/whatsapp.db?_foreign_keys=on", dbLog)
+	container, err := sqlstore.New(context.Background(), "sqlite3", "file:store/whatsapp.db?_foreign_keys=on", dbLog)
 	if err != nil {
 		logger.Errorf("Failed to connect to database: %v", err)
 		return
 	}
 
 	// Get device store - This contains session information
-	deviceStore, err := container.GetFirstDevice()
+	deviceStore, err := container.GetFirstDevice(context.Background())
 	if err != nil {
 		if err == sql.ErrNoRows {
 			// No device exists, create one
@@ -847,9 +851,12 @@ func main() {
 
 		case *events.Connected:
 			logger.Infof("Connected to WhatsApp")
+			os.Remove(loggedOutMarker)
 
 		case *events.LoggedOut:
 			logger.Warnf("Device logged out, please scan QR code to log in again")
+			// Readers of the store (the mca server) surface this file as a re-link alert.
+			os.WriteFile(loggedOutMarker, []byte(time.Now().UTC().Format(time.RFC3339)), 0644)
 		}
 	})
 
@@ -866,11 +873,25 @@ func main() {
 			return
 		}
 
-		// Print QR code for pairing with phone
+		// Print QR code for pairing with phone, or a pairing code when WA_PAIR_PHONE is set
+		pairPhone := os.Getenv("WA_PAIR_PHONE")
 		for evt := range qrChan {
-			if evt.Event == "code" {
+			if evt.Event == "code" && pairPhone != "" {
+				code, err := client.PairPhone(context.Background(), pairPhone, true, whatsmeow.PairClientChrome, "Chrome (Windows)")
+				if err != nil {
+					logger.Errorf("Failed to request pairing code: %v", err)
+					return
+				}
+				fmt.Printf("\nPAIRING CODE: %s\n", code)
+				os.WriteFile("store/pairing-code.txt", []byte(code), 0600)
+				pairPhone = ""
+			} else if evt.Event == "code" && os.Getenv("WA_PAIR_PHONE") == "" {
 				fmt.Println("\nScan this QR code with your WhatsApp app:")
 				qrterminal.GenerateHalfBlock(evt.Code, qrterminal.L, os.Stdout)
+				if img, err := qr.Encode(evt.Code, qr.M); err == nil {
+					img.Scale = 8
+					os.WriteFile("store/qr.png", img.PNG(), 0600)
+				}
 			} else if evt.Event == "success" {
 				connected <- true
 				break
@@ -905,6 +926,14 @@ func main() {
 
 	fmt.Println("\n✓ Connected to WhatsApp! Type 'help' for commands.")
 
+	go func() {
+		time.Sleep(20 * time.Second)
+		for {
+			refreshContactNames(client, messageStore, logger)
+			time.Sleep(5 * time.Minute)
+		}
+	}()
+
 	// Start REST API server
 	startRESTServer(client, messageStore, 8080)
 
@@ -927,9 +956,9 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 	// First, check if chat already exists in database with a name
 	var existingName string
 	err := messageStore.db.QueryRow("SELECT name FROM chats WHERE jid = ?", chatJID).Scan(&existingName)
-	if err == nil && existingName != "" {
+	if err == nil && existingName != "" && existingName != jid.User {
 		// Chat exists with a name, use that
-		logger.Infof("Using existing chat name for %s: %s", chatJID, existingName)
+		logger.Debugf("Using existing chat name")
 		return existingName
 	}
 
@@ -938,7 +967,7 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 
 	if jid.Server == "g.us" {
 		// This is a group chat
-		logger.Infof("Getting name for group: %s", chatJID)
+		logger.Debugf("Getting name for group")
 
 		// Use conversation data if provided (from history sync)
 		if conversation != nil {
@@ -973,7 +1002,7 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 
 		// If we didn't get a name, try group info
 		if name == "" {
-			groupInfo, err := client.GetGroupInfo(jid)
+			groupInfo, err := client.GetGroupInfo(context.Background(), jid)
 			if err == nil && groupInfo.Name != "" {
 				name = groupInfo.Name
 			} else {
@@ -982,15 +1011,13 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 			}
 		}
 
-		logger.Infof("Using group name: %s", name)
+		logger.Debugf("Using group name")
 	} else {
 		// This is an individual contact
-		logger.Infof("Getting name for contact: %s", chatJID)
+		logger.Debugf("Getting name for contact")
 
-		// Just use contact info (full name)
-		contact, err := client.Store.Contacts.GetContact(jid)
-		if err == nil && contact.FullName != "" {
-			name = contact.FullName
+		if resolved := resolveContactName(client, jid); resolved != "" {
+			name = resolved
 		} else if sender != "" {
 			// Fallback to sender
 			name = sender
@@ -999,10 +1026,79 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 			name = jid.User
 		}
 
-		logger.Infof("Using contact name: %s", name)
+		logger.Debugf("Using contact name")
 	}
 
 	return name
+}
+
+// resolveContactName looks the contact up by both its LID and its phone number,
+// since WhatsApp now addresses most chats by LID while the address book is keyed by phone.
+func resolveContactName(client *whatsmeow.Client, jid types.JID) string {
+	ctx := context.Background()
+	candidates := []types.JID{jid}
+	if jid.Server == types.HiddenUserServer {
+		if pn, err := client.Store.LIDs.GetPNForLID(ctx, jid); err == nil && !pn.IsEmpty() {
+			candidates = append([]types.JID{pn}, candidates...)
+		}
+	} else if lid, err := client.Store.LIDs.GetLIDForPN(ctx, jid); err == nil && !lid.IsEmpty() {
+		candidates = append(candidates, lid)
+	}
+
+	var contacts []types.ContactInfo
+	for _, c := range candidates {
+		if info, err := client.Store.Contacts.GetContact(ctx, c); err == nil && info.Found {
+			contacts = append(contacts, info)
+		}
+	}
+	pick := []func(types.ContactInfo) string{
+		func(c types.ContactInfo) string { return c.FullName },
+		func(c types.ContactInfo) string { return c.FirstName },
+		func(c types.ContactInfo) string { return c.BusinessName },
+		func(c types.ContactInfo) string { return c.PushName },
+	}
+	for _, field := range pick {
+		for _, c := range contacts {
+			if v := strings.TrimSpace(field(c)); v != "" {
+				return v
+			}
+		}
+	}
+	return ""
+}
+
+// refreshContactNames renames individual chats still stored under their number,
+// because contacts usually arrive through app state after the history sync.
+func refreshContactNames(client *whatsmeow.Client, messageStore *MessageStore, logger waLog.Logger) {
+	rows, err := messageStore.db.Query("SELECT jid FROM chats WHERE jid NOT LIKE '%@g.us' AND (name IS NULL OR name = '' OR name = substr(jid, 1, instr(jid, '@') - 1))")
+	if err != nil {
+		logger.Warnf("Failed to list unnamed chats: %v", err)
+		return
+	}
+	var jids []string
+	for rows.Next() {
+		var j string
+		if rows.Scan(&j) == nil {
+			jids = append(jids, j)
+		}
+	}
+	rows.Close()
+
+	renamed := 0
+	for _, j := range jids {
+		jid, err := types.ParseJID(j)
+		if err != nil {
+			continue
+		}
+		if name := resolveContactName(client, jid); name != "" {
+			if _, err := messageStore.db.Exec("UPDATE chats SET name = ? WHERE jid = ?", name, j); err == nil {
+				renamed++
+			}
+		}
+	}
+	if renamed > 0 {
+		logger.Infof("Renamed %d of %d unnamed chats", renamed, len(jids))
+	}
 }
 
 // Handle history sync events
@@ -1021,7 +1117,7 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 		// Try to parse the JID
 		jid, err := types.ParseJID(chatJID)
 		if err != nil {
-			logger.Warnf("Failed to parse JID %s: %v", chatJID, err)
+			logger.Warnf("Failed to parse JID: %v", err)
 			continue
 		}
 
@@ -1072,8 +1168,6 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 					mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength = extractMediaInfo(msg.Message.Message)
 				}
 
-				// Log the message content for debugging
-				logger.Infof("Message content: %v, Media Type: %v", content, mediaType)
 
 				// Skip messages with no content and no media
 				if content == "" && mediaType == "" {
@@ -1131,14 +1225,6 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 					logger.Warnf("Failed to store history message: %v", err)
 				} else {
 					syncedCount++
-					// Log successful message storage
-					if mediaType != "" {
-						logger.Infof("Stored message: [%s] %s -> %s: [%s: %s] %s",
-							timestamp.Format("2006-01-02 15:04:05"), sender, chatJID, mediaType, filename, content)
-					} else {
-						logger.Infof("Stored message: [%s] %s -> %s: %s",
-							timestamp.Format("2006-01-02 15:04:05"), sender, chatJID, content)
-					}
 				}
 			}
 		}
