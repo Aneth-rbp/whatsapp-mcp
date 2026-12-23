@@ -161,7 +161,7 @@ By default, just the metadata of the media is stored in the local database. The 
 
 In this fork the bridge handles files as follows (`whatsapp-bridge/media.go`):
 
-- **Saved on arrival.** WhatsApp expires media links after a few days, so files from the chats listed in `store/media-chats.txt` (one JID per line, `#` starts a comment, read on every message) are downloaded as soon as they arrive. Without that file nothing is saved on arrival. Files from other chats are only downloaded when `download_media` asks for them.
+- **Saved on arrival.** WhatsApp media links expire after about a month and the sender can delete the file, so files from the chats listed in `store/media-chats.txt` (one JID per line, `#` starts a comment, read on every message) are downloaded as soon as they arrive. Without that file nothing is saved on arrival. Files from other chats are only downloaded when `download_media` asks for them.
 - **Types.** Images, audio, PDF, `.docx` and HTML, up to 25 MB. Anything else, including videos, is not downloaded. View-once files are never saved.
 - **Storage.** `store/media/`, under a name derived from the message, never the sender's file name. Files are deleted after 15 days.
 - **Errors.** `/api/download` returns a `reason`: `not_found`, `unsupported`, `too_large`, `expired` or `failed`.
