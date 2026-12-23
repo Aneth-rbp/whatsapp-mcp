@@ -159,6 +159,13 @@ You can send various media types to your WhatsApp contacts:
 
 By default, just the metadata of the media is stored in the local database. The message will indicate that media was sent. To access this media you need to use the download_media tool which takes the `message_id` and `chat_jid` (which are shown when printing messages containing the meda), this downloads the media and then returns the file path which can be then opened or passed to another tool.
 
+In this fork the bridge handles files as follows (`whatsapp-bridge/media.go`):
+
+- **Saved on arrival.** WhatsApp expires media links after a few days, so files from the chats listed in `store/media-chats.txt` (one JID per line, `#` starts a comment, read on every message) are downloaded as soon as they arrive. Without that file nothing is saved on arrival. Files from other chats are only downloaded when `download_media` asks for them.
+- **Types.** Images, audio, PDF, `.docx` and HTML, up to 25 MB. Anything else, including videos, is not downloaded. View-once files are never saved.
+- **Storage.** `store/media/`, under a name derived from the message, never the sender's file name. Files are deleted after 15 days.
+- **Errors.** `/api/download` returns a `reason`: `not_found`, `unsupported`, `too_large`, `expired` or `failed`.
+
 ## Technical Details
 
 1. Claude sends requests to the Python MCP server
