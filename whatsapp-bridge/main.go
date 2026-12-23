@@ -577,13 +577,8 @@ func extractDirectPathFromURL(url string) string {
 		return url // Return original URL if parsing fails
 	}
 
-	pathPart := parts[1]
-
-	// Remove query parameters
-	pathPart = strings.SplitN(pathPart, "?", 2)[0]
-
-	// Create proper direct path format
-	return "/" + pathPart
+	// The query carries the signature (oh, oe); without it WhatsApp answers 403
+	return "/" + parts[1]
 }
 
 // Start a REST API server to expose the WhatsApp client functionality

@@ -158,6 +158,13 @@ func TestPurgeRemovesOnlyOldFiles(t *testing.T) {
 	}
 }
 
+func TestDirectPathKeepsSignature(t *testing.T) {
+	got := extractDirectPathFromURL("https://mmg.whatsapp.net/v/t62/file.enc?ccb=11-4&oh=sig&oe=69000000&mms3=true")
+	if got != "/v/t62/file.enc?ccb=11-4&oh=sig&oe=69000000&mms3=true" {
+		t.Error(got)
+	}
+}
+
 func TestDocumentFilename(t *testing.T) {
 	if got := documentFilename("Contrato", "application/pdf"); got != "Contrato.pdf" {
 		t.Error(got)
