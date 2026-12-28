@@ -204,10 +204,12 @@ type SendMessageRequest struct {
 	Recipient string `json:"recipient"`
 	Message   string `json:"message"`
 	MediaPath string `json:"media_path,omitempty"`
+	// JIDs to notify; text messages only.
+	Mentions []string `json:"mentions,omitempty"`
 }
 
 // Function to send a WhatsApp message
-func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message string, mediaPath string) (bool, string) {
+func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message string, mediaPath string, mentions []string) (bool, string) {
 	if !client.IsConnected() {
 		return false, "Not connected to WhatsApp"
 	}
@@ -234,6 +236,10 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 	}
 
 	msg := &waProto.Message{}
+
+	if mediaPath != "" && len(mentions) > 0 {
+		return false, "Mentions are only supported in text messages"
+	}
 
 	// Check if we have media to send
 	if mediaPath != "" {
@@ -362,7 +368,10 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 			}
 		}
 	} else {
-		msg.Conversation = proto.String(message)
+		msg, err = buildTextMessage(message, mentions)
+		if err != nil {
+			return false, fmt.Sprintf("Error building message: %v", err)
+		}
 	}
 
 	// Send message
@@ -612,7 +621,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		fmt.Println("Received request to send message")
 
 		// Send the message
-		success, message := sendWhatsAppMessage(client, req.Recipient, req.Message, req.MediaPath)
+		success, message := sendWhatsAppMessage(client, req.Recipient, req.Message, req.MediaPath, req.Mentions)
 		fmt.Println("Message sent", success, message)
 		// Set response headers
 		w.Header().Set("Content-Type", "application/json")
@@ -628,6 +637,8 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 			Message: message,
 		})
 	})
+
+	http.HandleFunc("/api/group-members", handleGroupMembers(client))
 
 	// Handler for downloading media
 	http.HandleFunc("/api/download", func(w http.ResponseWriter, r *http.Request) {
