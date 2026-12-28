@@ -166,6 +166,10 @@ In this fork the bridge handles files as follows (`whatsapp-bridge/media.go`):
 - **Storage.** `store/media/`, under a name derived from the message, never the sender's file name. Files are deleted after 15 days.
 - **Errors.** `/api/download` returns a `reason`: `not_found`, `unsupported`, `too_large`, `expired` or `failed`.
 
+#### Mentions
+
+`/api/send` accepts `mentions`, a list of JIDs to notify. The message must contain `@<user part of the JID>` for each one, and it only works for text messages. `POST /api/group-members` with `{"chat_jid": "<group JID>"}` returns the members of a group (`jid`, `phone`, `lid`); `jid` is the one to mention.
+
 ## Technical Details
 
 1. Claude sends requests to the Python MCP server
